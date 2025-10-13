@@ -86,6 +86,7 @@ function initScanner() {
     console.log('Scanner object created. Rendering...');
 
     scanner.render(
+      // Complete: Full onScanSuccess Handler (inside scanner.render in initScanner)
       async function onScanSuccess(decodedText, decodedResult) {
         console.log('*** QR DETECTED! *** Starting validation...', decodedText);
 
@@ -94,7 +95,7 @@ function initScanner() {
 
         const now = Date.now();
 
-        // Global cooldown check
+        // Global cooldown check (3s since last scan)
         if (now - lastScanTime < GLOBAL_COOLDOWN_MS) {
           resultDiv.innerHTML = '<span style="color: orange;">Please wait before scanning again.</span>';
           return;
@@ -104,25 +105,43 @@ function initScanner() {
         // Immediate "Processing..." for speed
         resultDiv.innerHTML = '<span style="color: blue;">Processing scan...</span>';
 
-        // Pause scanner
+        // Pause scanner for global cooldown duration
         if (scanner) {
+          console.log('Pausing scanner for global cooldown...');
           scanner.pause(false);
           setTimeout(() => {
-            if (scanner) scanner.resume();
+            if (scanner) {
+              console.log('Resuming scanner after global cooldown...');
+              scanner.resume();
+            }
           }, GLOBAL_COOLDOWN_MS);
         }
 
-        // Step 1: Parse QR (fast)
+        // Step 1: Parse QR and find employee (fast, sync)
         const employeeData = parseQRAndFindEmployee(decodedText);
         if (!employeeData || !employeeData.id) {
+          console.warn('Invalid QR: No matching employee found.');
           resultDiv.innerHTML = '<span style="color: red; font-weight: bold;">Invalid QR Code! Employee not found.</span>';
           setTimeout(resetResult, 3000);  // Faster reset
           return;
         }
 
         const { id: employeeId, first_name, last_name, job_position_name } = employeeData;
+        console.log('Valid employee found:', employeeId, first_name);
+
         const fullName = `${first_name} ${last_name}`.trim();
-        const nowTime = new Date().toISOString().slice(11, 19);  // HH:MM:SS
+
+        // FIXED: Capture LOCAL time (matches current_time.js - no UTC)
+        const localNow = new Date();  // Local time
+        const today = localNow.getFullYear() + '-' +
+          String(localNow.getMonth() + 1).padStart(2, '0') + '-' +
+          String(localNow.getDate()).padStart(2, '0');  // YYYY-MM-DD local
+        let localHours = localNow.getHours().toString().padStart(2, '0');
+        let localMinutes = localNow.getMinutes().toString().padStart(2, '0');
+        let localSeconds = localNow.getSeconds().toString().padStart(2, '0');
+        const nowTime = `${localHours}:${localMinutes}:${localSeconds}`;  // 24h local HH:MM:SS
+
+        console.log('Local scan time:', today, nowTime);  // Debug: Matches screen? (Remove after test)
 
         // Step 2: Parallel checks (cooldown + clocked-in) for speed
         const [tooRecent, isClockedInToday] = await Promise.all([
@@ -131,6 +150,7 @@ function initScanner() {
         ]);
 
         if (tooRecent) {
+          console.warn('Employee on cooldown.');
           resultDiv.innerHTML = '<span style="color: orange; font-weight: bold;">Please wait 3 minutes before scanning again today.</span>';
           setTimeout(resetResult, 3000);
           return;
@@ -143,12 +163,11 @@ function initScanner() {
         // Step 3: Capture snapshot in parallel (non-blocking for log)
         const snapshotPathPromise = captureQRSnapshot();  // Starts now
 
-        // Step 4: Prepare and log (use promised snapshot)
-        const today = new Date().toISOString().split('T')[0];
+        // Step 4: Prepare log data (use local time)
         const logData = {
           employee_id: employeeId,
-          date: today,
-          [timeField]: nowTime,
+          date: today,  // Local date string
+          [timeField]: nowTime,  // Local time string (HH:MM:SS)
           qr_snapshot_path: null,  // Will update with path
           check_type: checkType,
           synced: 0
@@ -160,27 +179,30 @@ function initScanner() {
 
         const success = await logAttendance(logData);
         if (!success) {
+          console.error('Failed to log attendance.');
           resultDiv.innerHTML = '<span style="color: red; font-weight: bold;">Logging failed. Try again or contact admin.</span>';
           setTimeout(resetResult, 3000);
           return;
         }
 
-        // Step 5: Immediate success UI (faster than before)
+        // Step 5: UI Success + Preview Snapshot (immediate)
         resultDiv.innerHTML = `<span style="color: green; font-weight: bold;">${fullName} successfully ${statusMsg} at ${nowTime}!</span>`;
 
         // Preview snapshot if captured (async, non-blocking)
         if (snapshotPath) {
           const img = document.createElement("img");
-          img.src = `./${snapshotPath}`;  // Relative URL (adjust if needed, e.g., full path)
+          img.src = `./${snapshotPath}`;  // Relative URL (adjust if needed, e.g., full path like '/uploads/snapshots/file.png')
           img.style.width = "200px";
           img.style.marginTop = "10px";
           img.onerror = () => console.warn('Snapshot preview failed to load');
           resultDiv.appendChild(img);
         }
 
-        // Step 6: Sync if online (non-blocking)
+        console.log('Logged successfully. Action:', checkType);
+
+        // Step 6: Queue and sync to Firebase (non-blocking)
         if (isOnline()) {
-          fullSync().catch(console.error);
+          fullSync().catch(e => console.error('Sync failed:', e));
         } else {
           queueAttendance(logData);
           const queuedSpan = document.createElement('span');
@@ -189,10 +211,10 @@ function initScanner() {
           resultDiv.appendChild(queuedSpan);
         }
 
-        // Step 7: Refresh recent logs only on success
+        // Step 7: Refresh recent logs table ONLY on success
         loadRecentLogs();
 
-        // Reset after 3s (faster)
+        // Reset UI after 3s (faster feedback)
         setTimeout(resetResult, 3000);
       },
 

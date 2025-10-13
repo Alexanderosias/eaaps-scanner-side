@@ -1,6 +1,7 @@
 <?php
 ob_start();
-ini_set('display_errors', 1);  // TEMP: 0 for prod
+date_default_timezone_set('Asia/Manila');
+ini_set('display_errors', 1);
 error_reporting(E_ALL);
 ini_set('log_errors', 1);
 ini_set('error_log', __DIR__ . '/php_errors.log');
@@ -60,6 +61,8 @@ try {
   if (!$mysqli || $mysqli->connect_error) {
     throw new Exception('MySQL failed: ' . ($mysqli ? $mysqli->connect_error : 'No connection'));
   }
+  // FIXED: Set MySQL session TZ to PHT (NOW() uses this)
+  $mysqli->query("SET time_zone = '+08:00'");  // UTC+8 for PHT
 } catch (Exception $e) {
   ob_end_clean();
   die(json_encode(['success' => false, 'message' => 'Database connection failed: ' . $e->getMessage()]));
@@ -285,28 +288,30 @@ switch ($action) {
           ORDER BY al.created_at DESC 
           LIMIT ?";
       $stmt = $mysqli->prepare($query);
+      if (!$stmt) throw new Exception('Prepare failed: ' . $mysqli->error);
       $stmt->bind_param('i', $limit);
       $stmt->execute();
       $result = $stmt->get_result();
       $logs = $result->fetch_all(MYSQLI_ASSOC);
       $stmt->close();
 
-      // FIXED: 12-hour format (h:i:s A)
+      // FIXED: Format stored local time in PHT to 12h (h:i:s A)
       foreach ($logs as &$log) {
-        $log['time_in_formatted'] = $log['time_in'] ? date('h:i:s A', strtotime($log['time_in'])) : 'N/A';
+        $log['time_in_formatted'] = $log['time_in'] ? date('h:i:s A', strtotime($log['time_in'])) : 'N/A';  // e.g., "10:02:00 PM"
         $log['time_out_formatted'] = $log['time_out'] ? date('h:i:s A', strtotime($log['time_out'])) : 'N/A';
         $log['status_display'] = $log['time_out'] ? 'Clocked Out' : 'Clocked In';
         $log['has_snapshot'] = !empty($log['qr_snapshot_path']);
       }
 
       ob_end_clean();
-      echo json_encode(['success' => true, 'data' => $logs]);
+      echo json_encode(['success' => true, 'data' => $logs], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     } catch (Exception $e) {
       error_log("Get Recent Logs Error: " . $e->getMessage());
       ob_end_clean();
-      echo json_encode(['success' => false, 'message' => 'Failed to load recent logs']);
+      echo json_encode(['success' => false, 'message' => 'Failed to load recent logs: ' . $e->getMessage()]);
     }
     break;
+
 
   case 'get_last_log_time':  // NEW: GET: Get last log time for cooldown check
     try {
@@ -395,9 +400,12 @@ switch ($action) {
       }
       $empStmt->close();
 
-      $currentTime = date('Y-m-d H:i:s');  // Server time if not provided
-      if ($time_in) $time_in = date('Y-m-d H:i:s', strtotime($time_in));
-      if ($time_out) $time_out = date('Y-m-d H:i:s', strtotime($time_out));
+      $currentTime = date('Y-m-d H:i:s');  // Now PHT time
+      if ($time_in) $time_in = date('Y-m-d H:i:s', strtotime($date . ' ' . $time_in));  // Combines local, formats in PHT
+      if ($time_out) $time_out = date('Y-m-d H:i:s', strtotime($date . ' ' . $time_out));
+
+      // Log for debug (remove after test)
+      error_log("Storing PHT time: date=$date, time_in=$time_in, time_out=$time_out");
 
       // Check for existing record today
       $checkQuery = "
@@ -417,20 +425,18 @@ switch ($action) {
       $actionType = 'clock_in';  // Default
 
       if (!$existing) {
-        // No record today: Insert new with time_in
+        // Insert with PHT time
         $insertQuery = "
               INSERT INTO attendance_logs (id, employee_id, date, time_in, qr_snapshot_path, synced, created_at, updated_at) 
-              VALUES (?, ?, ?, ?, ?, 0, NOW(), NOW())";
+              VALUES (?, ?, ?, ?, ?, 0, ?, ?)";  // Use PHT $currentTime for timestamps
         $insertStmt = $mysqli->prepare($insertQuery);
         if (!$insertStmt) throw new Exception('Insert prepare failed: ' . $mysqli->error);
-        $time_in = $currentTime;  // Set now if not provided
-        // FIXED: 'sisss' for s(id), i(employee_id), s(date), s(time_in), s(path)
-        $insertStmt->bind_param('sisss', $logId, $employee_id, $date, $time_in, $qr_snapshot_path);
+        $insertStmt->bind_param('sisssss', $logId, $employee_id, $date, $time_in, $qr_snapshot_path, $currentTime, $currentTime);
         if (!$insertStmt->execute()) {
           throw new Exception('Insert execute failed: ' . $insertStmt->error);
         }
         $insertStmt->close();
-        error_log("New attendance log inserted for employee {$employee_id} (clock-in) ID: {$logId}");
+        error_log("New PHT attendance log inserted for employee {$employee_id} (clock-in) ID: {$logId}");
       } else {
         if ($existing['time_out'] !== null) {
           throw new Exception('Already clocked out for today. Scan again tomorrow.');
@@ -525,6 +531,7 @@ switch ($action) {
       echo json_encode(['success' => false, 'message' => $e->getMessage()]);
     }
     break;
+
 
   case 'get_today_status':  // GET: For JS pre-check (today's record: time_in, time_out for cooldown/clocked-out)
     try {
